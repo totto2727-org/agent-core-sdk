@@ -20,5 +20,3 @@ See the [checked invocation flows](./agent_cli_test.mbt) for completion, callbac
 ## API
 
 [Mooncakes API reference for `totto2727/agent-core-sdk/cli`](https://mooncakes.io/docs/totto2727/agent-core-sdk/cli)
-
-_This README was generated from the [share-artifact skill](https://raw.githubusercontent.com/totto2727-org/agent/refs/heads/main/plugins/totto2727-coding/skills/share-artifact/SKILL.md) and [README template](https://raw.githubusercontent.com/totto2727-org/agent/refs/heads/main/plugins/totto2727-coding/skills/share-artifact/readme/template.md)._
