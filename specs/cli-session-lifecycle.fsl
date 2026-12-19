@@ -1,0 +1,285 @@
+// Formal specification of the agent-core-sdk JSONL CLI process lifecycle.
+// Mirrors src/cli/agent_cli.mbt (`run`, `RunResult`, `AgentCliError`, `ChildExit`):
+// - Spawns child process with stdin writer, ordered JSONL stdout reader, and stderr reader.
+// - Returning false from `on_event` sets `stop_requested`, cancels child, discards stderr, and yields `Stopped`.
+// - Nonzero child exit cancels stdout reader, awaits stderr, and yields `Failed(code, stderr)`.
+// - Malformed JSONL or FromJson decoding failure raises `AgentCliError::InvalidJson` after task-group cleanup.
+// - External task cancellation hard-cancels the child and closes all pipes.
+
+@requirement("REQ-CLI-000", "JSONL agent CLI process lifecycle, streaming events, exit classification, and cancellation-safe cleanup")
+spec CliSessionLifecycle {
+  enum Phase {
+    Idle, Running, Draining, Terminated
+  }
+
+  enum ChildStatus {
+    ChildNotStarted, ChildRunning, ChildExitedZero, ChildExitedNonZero, ChildCancelledForStop, ChildCancelledExternal
+  }
+
+  enum StreamState {
+    StreamIdle, StreamOpen, StreamClosed, StreamInvalidJson, StreamStoppedByCallback, StreamCancelled
+  }
+
+  enum StderrState {
+    StderrIdle, StderrReading, StderrCaptured, StderrDiscarded
+  }
+
+  enum Outcome {
+    NoOutcome, OutcomeCompleted, OutcomeStopped, OutcomeFailed, OutcomeInvalidJsonError, OutcomeExternalCancel
+  }
+
+  state {
+    phase: Phase,
+    child_status: ChildStatus,
+    stream_state: StreamState,
+    stderr_state: StderrState,
+    stop_requested: Bool,
+    stdin_closed: Bool,
+    stdout_closed: Bool,
+    stderr_closed: Bool,
+    child_reaped: Bool,
+    outcome: Outcome
+  }
+
+  init {
+    phase = Idle
+    child_status = ChildNotStarted
+    stream_state = StreamIdle
+    stderr_state = StderrIdle
+    stop_requested = false
+    stdin_closed = true
+    stdout_closed = true
+    stderr_closed = true
+    child_reaped = true
+    outcome = NoOutcome
+  }
+
+  @requirement("REQ-CLI-001", "Spawning an invocation starts child process and opens stdin, stdout, and stderr tasks")
+  action spawn_process() {
+    requires phase == Idle
+    phase = Running
+    child_status = ChildRunning
+    stream_state = StreamOpen
+    stderr_state = StderrReading
+    stop_requested = false
+    stdin_closed = false
+    stdout_closed = false
+    stderr_closed = false
+    child_reaped = false
+    outcome = NoOutcome
+    ensures phase == Running
+    ensures child_status == ChildRunning
+  }
+
+  @requirement("REQ-CLI-002", "Valid JSONL event with callback returning true keeps streaming active")
+  action deliver_event_continue() {
+    requires phase == Running
+    requires stream_state == StreamOpen
+    requires not stop_requested
+    phase = Running
+    ensures phase == Running
+    ensures stream_state == StreamOpen
+  }
+
+  @requirement("REQ-CLI-003", "Callback returning false sets stop_requested, cancels child, and closes stdout")
+  action deliver_event_stop() {
+    requires phase == Running
+    requires stream_state == StreamOpen
+    requires not stop_requested
+    stop_requested = true
+    stream_state = StreamStoppedByCallback
+    stdout_closed = true
+    ensures stop_requested
+    ensures stream_state == StreamStoppedByCallback
+    ensures stdout_closed
+  }
+
+  @requirement("REQ-CLI-004", "Malformed JSONL or incompatible FromJson event raises InvalidJson after full resource cleanup")
+  action deliver_invalid_json() {
+    requires phase == Running
+    requires stream_state == StreamOpen
+    requires not stop_requested
+    phase = Terminated
+    child_status = ChildCancelledExternal
+    stream_state = StreamInvalidJson
+    stderr_state = StderrDiscarded
+    stdin_closed = true
+    stdout_closed = true
+    stderr_closed = true
+    child_reaped = true
+    outcome = OutcomeInvalidJsonError
+    ensures phase == Terminated
+    ensures outcome == OutcomeInvalidJsonError
+  }
+
+  @requirement("REQ-CLI-005", "Child exiting with status 0 without stop_requested transitions to Draining for stdout and stderr completion")
+  action child_exit_zero() {
+    requires phase == Running
+    requires child_status == ChildRunning
+    requires not stop_requested
+    phase = Draining
+    child_status = ChildExitedZero
+    child_reaped = true
+    stdin_closed = true
+    ensures phase == Draining
+    ensures child_status == ChildExitedZero
+  }
+
+  @requirement("REQ-CLI-006", "Child exiting with nonzero status without stop_requested cancels stdout and drains stderr")
+  action child_exit_nonzero() {
+    requires phase == Running
+    requires child_status == ChildRunning
+    requires not stop_requested
+    phase = Draining
+    child_status = ChildExitedNonZero
+    stream_state = StreamCancelled
+    stdout_closed = true
+    stdin_closed = true
+    child_reaped = true
+    ensures phase == Draining
+    ensures child_status == ChildExitedNonZero
+    ensures stdout_closed
+  }
+
+  @requirement("REQ-CLI-007", "Child wait after callback stop resolves as CancelledForStop and discards stderr")
+  action child_stop_wait() {
+    requires phase == Running
+    requires stop_requested
+    phase = Draining
+    child_status = ChildCancelledForStop
+    stderr_state = StderrDiscarded
+    stdin_closed = true
+    stdout_closed = true
+    stderr_closed = true
+    child_reaped = true
+    ensures phase == Draining
+    ensures child_status == ChildCancelledForStop
+    ensures stderr_state == StderrDiscarded
+  }
+
+  @requirement("REQ-CLI-008", "Draining completes pipes and classifies RunResult as Completed, Stopped, or Failed")
+  action finish_drain() {
+    requires phase == Draining
+    phase = Terminated
+    stdin_closed = true
+    stdout_closed = true
+    stderr_closed = true
+    child_reaped = true
+    if child_status == ChildExitedZero {
+      stream_state = StreamClosed
+      stderr_state = StderrCaptured
+      outcome = OutcomeCompleted
+    }
+
+    else {
+      if child_status == ChildExitedNonZero {
+        stderr_state = StderrCaptured
+        outcome = OutcomeFailed
+      }
+
+      else {
+        stderr_state = StderrDiscarded
+        outcome = OutcomeStopped
+      }
+    }
+
+    ensures phase == Terminated
+    ensures outcome != NoOutcome
+  }
+
+  @requirement("REQ-CLI-009", "External task cancellation hard-cancels child and cleans up all pipes")
+  action external_cancel() {
+    requires phase == Running or phase == Draining
+    phase = Terminated
+    child_status = ChildCancelledExternal
+    stream_state = StreamCancelled
+    stderr_state = StderrDiscarded
+    stdin_closed = true
+    stdout_closed = true
+    stderr_closed = true
+    child_reaped = true
+    outcome = OutcomeExternalCancel
+    ensures phase == Terminated
+    ensures outcome == OutcomeExternalCancel
+  }
+
+  @requirement("REQ-CLI-010", "Reset session state for a new invocation")
+  action reset() {
+    requires phase == Terminated
+    phase = Idle
+    child_status = ChildNotStarted
+    stream_state = StreamIdle
+    stderr_state = StderrIdle
+    stop_requested = false
+    stdin_closed = true
+    stdout_closed = true
+    stderr_closed = true
+    child_reaped = true
+    outcome = NoOutcome
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-CLI-INV-001", "All child pipes are closed and child is reaped whenever a run terminates")
+  invariant ResourcesCleanedOnTermination {
+    phase == Terminated =>(stdin_closed and stdout_closed and stderr_closed and child_reaped)
+  }
+
+  @requirement("REQ-CLI-INV-002", "Stopped outcome only occurs after callback stop and always discards stderr")
+  invariant StoppedRequiresCallbackAndDiscardsStderr {
+    outcome == OutcomeStopped =>(stop_requested and child_status == ChildCancelledForStop and stderr_state == StderrDiscarded)
+  }
+
+  @requirement("REQ-CLI-INV-003", "Completed outcome requires zero exit status and no callback stop")
+  invariant CompletedRequiresZeroExit {
+    outcome == OutcomeCompleted =>(child_status == ChildExitedZero and not stop_requested)
+  }
+
+  @requirement("REQ-CLI-INV-004", "Failed outcome requires nonzero exit status and captured stderr")
+  invariant FailedRequiresNonZeroAndStderr {
+    outcome == OutcomeFailed =>(child_status == ChildExitedNonZero and stderr_state == StderrCaptured)
+  }
+
+  @requirement("REQ-CLI-INV-005", "Invalid JSONL never yields Completed, Stopped, or Failed")
+  invariant InvalidJsonIsError {
+    stream_state == StreamInvalidJson =>(outcome == OutcomeInvalidJsonError)
+  }
+
+  @requirement("REQ-CLI-INV-006", "Non-terminated phases have NoOutcome, Running/Draining never have StreamInvalidJson, and Draining reflects a valid exit or stop")
+  invariant DrainingStateConsistent {
+    (phase != Terminated => outcome == NoOutcome) and
+    (phase == Running => stream_state != StreamInvalidJson) and
+    (phase == Draining =>(
+    stream_state != StreamInvalidJson and
+    (
+    (child_status == ChildExitedZero and not stop_requested) or
+    (child_status == ChildExitedNonZero and not stop_requested) or
+    (child_status == ChildCancelledForStop and stop_requested and stderr_state == StderrDiscarded)
+    )
+    ))
+  }
+
+  @requirement("REQ-CLI-008", "Completed outcome is reachable")
+  reachable ReachCompleted {
+    phase == Terminated and outcome == OutcomeCompleted
+  }
+
+  @requirement("REQ-CLI-007", "Callback-requested Stopped outcome is reachable")
+  reachable ReachStopped {
+    phase == Terminated and outcome == OutcomeStopped
+  }
+
+  @requirement("REQ-CLI-006", "Nonzero exit Failed outcome is reachable")
+  reachable ReachFailed {
+    phase == Terminated and outcome == OutcomeFailed
+  }
+
+  @requirement("REQ-CLI-004", "InvalidJson error outcome is reachable")
+  reachable ReachInvalidJson {
+    phase == Terminated and outcome == OutcomeInvalidJsonError
+  }
+
+  @requirement("REQ-CLI-009", "External cancellation outcome is reachable")
+  reachable ReachExternalCancel {
+    phase == Terminated and outcome == OutcomeExternalCancel
+  }
+}
